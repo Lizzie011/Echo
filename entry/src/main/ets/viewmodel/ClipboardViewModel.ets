@@ -424,48 +424,56 @@ export class ClipboardViewModel {
 
   // ==================== 操作 ====================
 
+  private async loadClipImage(path: string): Promise<image.PixelMap> {
+    const imgFile: fileIo.File = await fileIo.open(path, fileIo.OpenMode.READ_ONLY);
+    let buf: ArrayBuffer;
+    try {
+      const stat: fileIo.Stat = await fileIo.stat(imgFile.fd);
+      buf = new ArrayBuffer(stat.size);
+      const bytesRead: number = await fileIo.read(imgFile.fd, buf);
+      if (bytesRead !== stat.size) {
+        throw new Error('Incomplete image file');
+      }
+    } finally {
+      await fileIo.close(imgFile);
+    }
+
+    const imgSource: image.ImageSource = image.createImageSource(buf);
+    try {
+      return await imgSource.createPixelMap();
+    } finally {
+      await imgSource.release();
+    }
+  }
+
   async copyToClipboard(clip: ClipItem): Promise<void> {
     if (!this.systemPasteboard) return;
     if (clip.type !== 'text' && clip.type !== 'image') return;
 
-    this.skipNextUpdate = true;
-    this.lastContent = clip.content;
+    const sp: pasteboard.SystemPasteboard = this.systemPasteboard;
     try {
-      const sp: pasteboard.SystemPasteboard = this.systemPasteboard;
-      if (clip.type === 'image') {
-        // 检查图片文件是否存在
-        try {
-          fileIo.statSync(clip.content);
-        } catch (e) {
-          hilog.warn(0x0000, TAG, `Image file not found: ${clip.content}`);
-          throw new Error('Image file missing');
+      let pixelMap: image.PixelMap | null = null;
+      try {
+        const pData: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN,
+          clip.type === 'image' ? '' : clip.content);
+        if (clip.type === 'image') {
+          pixelMap = await this.loadClipImage(clip.content);
+          // 用 addRecord 方式构建 PasteData，兼容性更好
+          const record: pasteboard.PasteDataRecord = pasteboard.createRecord(pasteboard.MIMETYPE_PIXELMAP, pixelMap);
+          pData.addRecord(record);
         }
-        // 读取图片文件到 PixelMap
-        const imgFile: fileIo.File = fileIo.openSync(clip.content, 0o0);
-        const stat: fileIo.Stat = fileIo.statSync(clip.content);
-        const buf: ArrayBuffer = new ArrayBuffer(stat.size);
-        fileIo.readSync(imgFile.fd, buf);
-        fileIo.closeSync(imgFile);
-        const imgSource: image.ImageSource = image.createImageSource(buf);
-        const pixelMap: image.PixelMap = await imgSource.createPixelMap();
-        // 用 addRecord 方式构建 PasteData，兼容性更好
-        const pData: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, '');
-        const record: pasteboard.PasteDataRecord = pasteboard.createRecord(pasteboard.MIMETYPE_PIXELMAP, pixelMap);
-        pData.addRecord(record);
+        this.skipNextUpdate = true;
+        this.lastContent = clip.content;
         await new Promise<void>((resolve: () => void, reject: (reason: Error) => void): void => {
           sp.setData(pData, (err: Error): void => {
             if (err) { reject(err); } else { resolve(); }
           });
         });
-        hilog.info(0x0000, TAG, 'Image copied to clipboard successfully');
-      } else {
-        const pData: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, clip.content);
-        await new Promise<void>((resolve: () => void, reject: (reason: Error) => void): void => {
-          sp.setData(pData, (err: Error): void => {
-            if (err) { reject(err); } else { resolve(); }
-          });
-        });
-        hilog.info(0x0000, TAG, 'Text copied to clipboard successfully');
+        hilog.info(0x0000, TAG, `${pixelMap ? 'Image' : 'Text'} copied to clipboard successfully`);
+      } finally {
+        if (pixelMap) {
+          await pixelMap.release();
+        }
       }
     } catch (err) {
       this.skipNextUpdate = false;
